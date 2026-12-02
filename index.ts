@@ -603,6 +603,9 @@ export default function sessionArchive(pi: ExtensionAPI) {
 		if (event.reason === "reload") return;
 		const file = ctx.sessionManager.getSessionFile();
 		if (!file || event.targetSessionFile === file) return;
+		// A move to another directory (pi-session-relocate) switches to a new file of the same session:
+		// the session goes on there, and its session_start arms the archive on that file.
+		if (event.targetSessionFile && sessionIdFromFile(event.targetSessionFile) === sessionIdFromFile(file)) return;
 		const cwd = headerCwd(file) ?? ctx.sessionManager.getCwd();
 		const dir = join(archiveRoot(), cwdDirName(cwd));
 		mkdirSync(dir, { recursive: true });

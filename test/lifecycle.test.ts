@@ -177,6 +177,27 @@ test("quitting merges a leftover tail into the archived copy instead of supersed
 	assert.equal(readFileSync(archived, "utf8"), `${[header, entry("a", null), entry("b", "a")].join("\n")}\n`);
 });
 
+test("a tagged session moved to another directory stays live, so the move tool can finish", () => {
+	const { file, shutdown } = loadExtension("[ARCHIVE] done");
+	writeLines(file, [header, entry("a", null)]);
+	const moved = join(agentDir, "sessions", cwdDirName("/work/main"), FILE);
+
+	shutdown({ reason: "resume", targetSessionFile: moved });
+
+	assert.ok(existsSync(file));
+	assert.equal(existsSync(join(agentDir, "sessions-archive", "index.json")), false);
+});
+
+test("switching from a tagged session to another session still archives it", () => {
+	const { file, shutdown } = loadExtension("[ARCHIVE] done");
+	writeLines(file, [header, entry("a", null)]);
+
+	shutdown({ reason: "resume", targetSessionFile: join(liveDir, `2026-10-02T10-00-00-000Z_${OTHER_ID}.jsonl`) });
+
+	assert.equal(existsSync(file), false);
+	assert.ok(existsSync(join(agentDir, "sessions-archive", cwdDirName(CWD), FILE)));
+});
+
 test("an untagged session is never archived", () => {
 	const { file, shutdown } = loadExtension("still working");
 	writeLines(file, [header, entry("a", null)]);

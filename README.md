@@ -15,7 +15,7 @@ Updates ship with `pi update --extensions`. The extension applies to your next s
 Archiving is deliberately two-phase, so nothing is pulled from under the live session manager:
 
 1. On archive (agent tool, `/archive`, or the picker), the session is only renamed with an `[ARCHIVE]` tag. It still runs normally.
-2. When the session closes (`session_shutdown`), the file physically moves out of pi's sessions tree into `~/.pi/agent/sessions-archive/`, in a per-cwd subdirectory. Its companions move with it: the `<session>/` directory (subagent runs, forks), the `subagent-artifacts` runs whose meta names it as parent, and its agent-browser screenshots. An `index.json` there records the original name, cwd, and archive date. A `/reload` is not a close: the session keeps running on the same file, so nothing moves.
+2. When the session closes (`session_shutdown`), the file physically moves out of pi's sessions tree into `~/.pi/agent/sessions-archive/`, in a per-cwd subdirectory. Its companions move with it: the `<session>/` directory (subagent runs, forks), the `subagent-artifacts` runs whose meta names it as parent, and its agent-browser screenshots. An `index.json` there records the original name, cwd, and archive date. A `/reload` is not a close: the session keeps running on the same file, so nothing moves. Neither is a move to another directory (such as `session_move` from pi-session-relocate): the session goes on in a new file with the same id, and it is archived from there when it closes.
 
 `/archives` opens a scrollable picker over that tree: type to filter on name or first message, tab toggles scope (current directory vs all, like `/resume`), ctrl+s toggles sort (archive date vs name). Selecting an entry asks what to do before anything moves:
 

@@ -1,9 +1,10 @@
 /**
- * Archive sessions out of /resume. A tool the agent calls when the user wraps
- * up ("we're done with this session"), a /archive command, and /archives to
- * browse and resume archived sessions. The session file only leaves pi's
- * sessions tree when the session closes, so nothing is pulled from under the
- * session manager; the [ARCHIVE] tag in the name is the durable marker.
+ * Archive sessions out of /resume. Tools and commands let the user or agent
+ * archive, unarchive, list, and restore sessions (/archive, /unarchive,
+ * /archives, archive_session, unarchive_session, list_archived_sessions). The
+ * session file only leaves pi's sessions tree when the session closes, so
+ * nothing is pulled from under the session manager; the [ARCHIVE] tag in the
+ * name is the durable marker.
  *
  * archive/index.json maps each archived file to the name it had at archive
  * time plus its archive date (session names usually live near the head of the
@@ -19,6 +20,8 @@ import {
 	getSelectListTheme,
 	SessionManager,
 	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type ExtensionContext,
 	type SessionInfo,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
@@ -48,13 +51,16 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 
 const ARCHIVE_TAG = "[ARCHIVE] ";
+const ARCHIVE_TAG_TRIMMED = ARCHIVE_TAG.trim();
 const RESTORE_AND_RESUME = "Restore and resume";
 const RESUME_KEEP_ARCHIVED = "Resume, keep archived";
 const RESTORE_ONLY = "Restore only";
 const RESUME_LIVE_COPY = "Resume the live copy";
 const CANCEL = "Cancel";
 const MAX_VISIBLE = 12;
-
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 100;
+const MAX_AMBIGUOUS_CANDIDATES = 10;
 type Scope = "current" | "all";
 type SortMode = "date" | "name";
 
@@ -89,8 +95,21 @@ export function cwdDirName(cwd: string): string {
 	return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
+export function isTagged(name: string | undefined): boolean {
+	if (!name) return false;
+	return name === ARCHIVE_TAG_TRIMMED || name.startsWith(ARCHIVE_TAG);
+}
+
+export function untagged(name: string | undefined): string {
+	let result = (name ?? "").trim();
+	while (isTagged(result)) {
+		result = result.slice(ARCHIVE_TAG_TRIMMED.length).trim();
+	}
+	return result;
+}
+
 export function tagged(name: string | undefined): string {
-	const base = name?.startsWith(ARCHIVE_TAG) ? name.slice(ARCHIVE_TAG.length) : name ?? "";
+	const base = untagged(name);
 	return `${ARCHIVE_TAG}${base}`.trim();
 }
 
@@ -106,7 +125,7 @@ function headerCwd(file: string): string | undefined {
 }
 
 export function cleanName(name: string | undefined): string {
-	const cleaned = (name ?? "").replaceAll(ARCHIVE_TAG, "").trim();
+	const cleaned = untagged((name ?? "").replaceAll(ARCHIVE_TAG, ""));
 	return (cleaned || "(unnamed)").replace(/^["']|["']$/g, "");
 }
 
@@ -139,8 +158,8 @@ function stripTagInFile(file: string): void {
 			const match = line.match(/"name":"((?:[^"\\]|\\.)*)"/);
 			if (!match) return;
 			const decoded = JSON.parse(`"${match[1]}"`);
-			if (!decoded.startsWith(ARCHIVE_TAG)) return;
-			const stripped = JSON.stringify(decoded.slice(ARCHIVE_TAG.length)).slice(1, -1);
+			if (!isTagged(decoded)) return;
+			const stripped = JSON.stringify(untagged(decoded)).slice(1, -1);
 			lines[i] = line.replace(`"name":"${match[1]}"`, `"name":"${stripped}"`);
 			const tmp = `${file}.session-archive-tmp`;
 			writeFileSync(tmp, lines.join("\n"));
@@ -306,40 +325,13 @@ class ArchivePicker implements Component {
 		this.list = this.buildList();
 	}
 
-	private archiveDate(info: SessionInfo): Date {
-		const fromIndex = this.archiveDates.get(info.path);
-		if (fromIndex) return fromIndex;
-		try {
-			return statSync(info.path).mtime;
-		} catch {
-			return new Date(0);
-		}
-	}
-
 	private visible(): SessionInfo[] {
-		const query = this.search.getValue().trim().toLowerCase();
-		let items = this.all.filter(
-			(s) => this.scope === "all" || (s.cwd && normalizeCwd(s.cwd) === normalizeCwd(this.currentCwd)),
-		);
-		if (query) {
-			items = items.filter(
-				(s) =>
-					cleanName(s.name).toLowerCase().includes(query) || (s.firstMessage ?? "").toLowerCase().includes(query),
-			);
-		}
-		if (this.sortMode === "date") {
-			items = [...items].sort((a, b) => this.archiveDate(b).getTime() - this.archiveDate(a).getTime());
-		} else {
-			items = [...items].sort((a, b) => {
-				const nameA = cleanName(a.name);
-				const nameB = cleanName(b.name);
-				const unnamedA = nameA === "(unnamed)";
-				const unnamedB = nameB === "(unnamed)";
-				if (unnamedA !== unnamedB) return unnamedA ? 1 : -1;
-				return nameA.localeCompare(nameB);
-			});
-		}
-		return items;
+		return filterArchivedSessions(this.all, this.archiveDates, {
+			scope: this.scope,
+			currentCwd: this.currentCwd,
+			query: this.search.getValue(),
+			sortMode: this.sortMode,
+		});
 	}
 
 	private buildList(): SelectList {
@@ -347,7 +339,7 @@ class ArchivePicker implements Component {
 		this.filtered = items.map((s) => ({
 			value: s.path,
 			label: cleanName(s.name),
-			description: `${relativeTime(this.archiveDate(s))}  ·  ${s.cwd || "(unknown cwd)"}`,
+			description: `${relativeTime(archiveDateOf(s, this.archiveDates))}  ·  ${s.cwd || "(unknown cwd)"}`,
 		}));
 		this.byPath = new Map(items.map((s) => [s.path, s]));
 		this.selectedIndex = 0;
@@ -455,6 +447,91 @@ class ArchivePicker implements Component {
 	}
 }
 
+function archiveDateOf(info: SessionInfo, archiveDates: Map<string, Date>): Date {
+	const fromIndex = archiveDates.get(info.path);
+	if (fromIndex) return fromIndex;
+	try {
+		return statSync(info.path).mtime;
+	} catch {
+		return info.modified ?? new Date(0);
+	}
+}
+
+function filterArchivedSessions(
+	sessions: SessionInfo[],
+	archiveDates: Map<string, Date>,
+	options: { scope: Scope; currentCwd: string; query?: string; sortMode: SortMode },
+): SessionInfo[] {
+	const query = (options.query ?? "").trim().toLowerCase();
+	let items = sessions.filter(
+		(s) => options.scope === "all" || (s.cwd && normalizeCwd(s.cwd) === normalizeCwd(options.currentCwd)),
+	);
+	if (query) {
+		items = items.filter(
+			(s) =>
+				cleanName(s.name).toLowerCase().includes(query) ||
+				(s.firstMessage ?? "").toLowerCase().includes(query) ||
+				sessionIdFromFile(s.path).toLowerCase().includes(query),
+		);
+	}
+	if (options.sortMode === "date") {
+		return [...items].sort((a, b) => archiveDateOf(b, archiveDates).getTime() - archiveDateOf(a, archiveDates).getTime());
+	}
+	return [...items].sort((a, b) => {
+		const nameA = cleanName(a.name);
+		const nameB = cleanName(b.name);
+		const unnamedA = nameA === "(unnamed)";
+		const unnamedB = nameB === "(unnamed)";
+		if (unnamedA !== unnamedB) return unnamedA ? 1 : -1;
+		return nameA.localeCompare(nameB);
+	});
+}
+
+export function findArchivedMatches(sessions: SessionInfo[], query: string): SessionInfo[] {
+	const trimmed = query.trim();
+	if (!trimmed) return [];
+	const lower = trimmed.toLowerCase();
+	const resolvedQuery = resolve(trimmed);
+	const byPath = sessions.filter((s) => resolve(s.path) === resolvedQuery || basename(s.path) === trimmed);
+	if (byPath.length > 0) return byPath;
+	const byExactId = sessions.filter((s) => sessionIdFromFile(s.path).toLowerCase() === lower);
+	if (byExactId.length > 0) return byExactId;
+	const byIdPrefix = sessions.filter((s) => sessionIdFromFile(s.path).toLowerCase().startsWith(lower));
+	if (byIdPrefix.length > 0) return byIdPrefix;
+	return sessions.filter((s) => cleanName(s.name).toLowerCase().includes(lower));
+}
+
+type RestoreTarget =
+	| { ok: true; archivedFile: string; cwd: string; targetDir: string; target: string }
+	| { ok: false; reason: "missing" | "unreadable_cwd" | "live_exists"; message: string; target?: string };
+
+function resolveRestoreTarget(chosen: SessionInfo, index: Record<string, IndexEntry>): RestoreTarget {
+	const archivedFile = chosen.path;
+	if (!existsSync(archivedFile)) {
+		return { ok: false, reason: "missing", message: "Archived file no longer on disk" };
+	}
+	const rel = indexKeyOf(index, archivedFile);
+	const cwd = chosen.cwd || headerCwd(archivedFile) || (rel ? index[rel]?.cwd : undefined);
+	if (!cwd) {
+		return {
+			ok: false,
+			reason: "unreadable_cwd",
+			message: "Session header unreadable; resume it with: pi --session <file>",
+		};
+	}
+	const targetDir = join(getAgentDir(), "sessions", cwdDirName(cwd));
+	const target = join(targetDir, basename(archivedFile));
+	if (existsSync(target)) {
+		return {
+			ok: false,
+			reason: "live_exists",
+			message: `A live copy of this session already exists at ${target}; the archived copy stays in place.`,
+			target,
+		};
+	}
+	return { ok: true, archivedFile, cwd, targetDir, target };
+}
+
 /** Load every archived session, with its archive date from the index when known. */
 async function loadArchivedSessions(): Promise<{ sessions: SessionInfo[]; archiveDates: Map<string, Date> } | null> {
 	const root = archiveRoot();
@@ -475,8 +552,23 @@ async function loadArchivedSessions(): Promise<{ sessions: SessionInfo[]; archiv
 	return sessions.length > 0 ? { sessions, archiveDates } : null;
 }
 
+function clampLimit(limit: number | undefined): number {
+	if (limit === undefined || !Number.isFinite(limit)) return DEFAULT_LIST_LIMIT;
+	return Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(limit)));
+}
+
+function formatArchivedLine(session: SessionInfo, archiveDates: Map<string, Date>): string {
+	const id = sessionIdFromFile(session.path);
+	const date = archiveDateOf(session, archiveDates);
+	return `- ${id}  |  ${cleanName(session.name)}  |  ${relativeTime(date)} (${date.toISOString()})  |  ${session.cwd || "(unknown cwd)"}`;
+}
+
 export default function sessionArchive(pi: ExtensionAPI) {
 	let archiveOnShutdown = false;
+
+	function isCurrentArchived(): boolean {
+		return archiveOnShutdown || isTagged(pi.getSessionName());
+	}
 
 	function archive(ctx: { ui: { notify: (message: string, type?: "info" | "warning" | "error") => void } }): string {
 		pi.setSessionName(tagged(pi.getSessionName()));
@@ -486,38 +578,122 @@ export default function sessionArchive(pi: ExtensionAPI) {
 		return message;
 	}
 
-	pi.registerTool({
-		name: "archive_session",
-		label: "Archive session",
-		description:
-		"Archive the current session when the user says the work on it is done (\"we're done\", \"archive this session\"). Tags it [ARCHIVE] and moves it out of /resume once the session closes. Takes no arguments.",
-		parameters: Type.Object({}),
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			return { content: [{ type: "text", text: archive(ctx) }], details: {} };
-		},
-	});
+	function unarchiveCurrent(ctx: {
+		ui: { notify: (message: string, type?: "info" | "warning" | "error") => void };
+	}): { changed: boolean; message: string } {
+		if (!isCurrentArchived()) {
+			return { changed: false, message: "Session is not archived." };
+		}
+		const currentName = pi.getSessionName();
+		const hadTag = isTagged(currentName);
+		if (hadTag) pi.setSessionName(untagged(currentName));
+		archiveOnShutdown = false;
+		const message = hadTag
+			? "Session unarchived: removed [ARCHIVE] tag, stays in /resume when it closes."
+			: "Session unarchived: stays in /resume when it closes.";
+		ctx.ui.notify(message, "info");
+		return { changed: true, message };
+	}
 
-	pi.registerCommand("archive", {
-		description: "Archive the current session (tag + move out of /resume on close)",
-		handler: async (_args, ctx) => {
-			archive(ctx);
-		},
-	});
+	async function unarchiveByQuery(query: string, ctx: ExtensionContext) {
+		const trimmed = query.trim();
+		if (!trimmed) {
+			const result = unarchiveCurrent(ctx);
+			return { content: [{ type: "text" as const, text: result.message }], details: { scope: "current", ...result } };
+		}
 
-	pi.registerCommand("archives", {
-		description: "Browse archived sessions; restore one, resume it, or both",
-		handler: async (_args, ctx) => {
-			const loaded = await loadArchivedSessions();
-			if (!loaded) {
-				ctx.ui.notify("No archived sessions yet", "info");
-				return;
+		const currentFile = ctx.sessionManager.getSessionFile();
+		const currentId = currentFile ? sessionIdFromFile(currentFile) : "";
+		const lower = trimmed.toLowerCase();
+		const matchesCurrentExact =
+			Boolean(currentFile) &&
+			(resolve(trimmed) === resolve(currentFile!) ||
+				basename(currentFile!) === trimmed ||
+				(currentId !== "" && currentId.toLowerCase() === lower));
+		if (matchesCurrentExact) {
+			const result = unarchiveCurrent(ctx);
+			return { content: [{ type: "text" as const, text: result.message }], details: { scope: "current", ...result } };
+		}
+
+		const matchesCurrentPrefix =
+			isCurrentArchived() && currentId !== "" && currentId.toLowerCase().startsWith(lower);
+		const matchesCurrentName =
+			isCurrentArchived() && cleanName(pi.getSessionName()).toLowerCase().includes(lower);
+
+		const loaded = await loadArchivedSessions();
+		const storedMatches = loaded ? findArchivedMatches(loaded.sessions, trimmed) : [];
+		const otherStoredMatches = storedMatches.filter(
+			(s) => !currentId || sessionIdFromFile(s.path).toLowerCase() !== currentId.toLowerCase(),
+		);
+
+		if (otherStoredMatches.length === 0) {
+			if (matchesCurrentPrefix || matchesCurrentName) {
+				const result = unarchiveCurrent(ctx);
+				return { content: [{ type: "text" as const, text: result.message }], details: { scope: "current", ...result } };
 			}
-			const { sessions, archiveDates } = loaded;
-			const index = readIndex();
+			if (storedMatches.length === 0) {
+				const text = loaded
+					? `No archived session matches "${trimmed}". Use list_archived_sessions to browse available archives.`
+					: "No archived sessions found.";
+				return { content: [{ type: "text" as const, text }], details: { restored: false, reason: "not_found" } };
+			}
+		}
 
-			let chosen: SessionInfo | undefined;
-			if (ctx.mode === "tui") {
-				chosen = await ctx.ui.custom<SessionInfo | null>((tui, theme, keybindings, done) => {
+		const matchedByIdOrPath = storedMatches.every((s) => {
+			const id = sessionIdFromFile(s.path).toLowerCase();
+			return resolve(s.path) === resolve(trimmed) || basename(s.path) === trimmed || id.startsWith(lower);
+		});
+		const currentIsAmbiguous =
+			otherStoredMatches.length > 0 && (matchedByIdOrPath ? matchesCurrentPrefix : matchesCurrentPrefix || matchesCurrentName);
+		if (storedMatches.length > 1 || currentIsAmbiguous) {
+			const sorted = [...storedMatches].sort(
+				(a, b) => archiveDateOf(b, loaded!.archiveDates).getTime() - archiveDateOf(a, loaded!.archiveDates).getTime(),
+			);
+			const lines = sorted.slice(0, MAX_AMBIGUOUS_CANDIDATES).map((s) => formatArchivedLine(s, loaded!.archiveDates));
+			if (currentIsAmbiguous) {
+				lines.unshift(`- ${currentId}  |  ${cleanName(pi.getSessionName())}  |  current session (pending archive)`);
+			}
+			const extra =
+				sorted.length > MAX_AMBIGUOUS_CANDIDATES
+					? `\n...and ${sorted.length - MAX_AMBIGUOUS_CANDIDATES} more.`
+					: "";
+			const text = `Multiple sessions match "${trimmed}". Specify a more specific session ID:\n${lines.join("\n")}${extra}`;
+			return { content: [{ type: "text" as const, text }], details: { restored: false, reason: "ambiguous" } };
+		}
+
+		const chosen = storedMatches[0];
+		const resolved = resolveRestoreTarget(chosen, readIndex());
+		if (!resolved.ok) {
+			return {
+				content: [{ type: "text" as const, text: resolved.message }],
+				details: { restored: false, reason: resolved.reason, ...(resolved.target ? { target: resolved.target } : {}) },
+			};
+		}
+
+		const restoredPath = restoreArchived(resolved.archivedFile, resolved.targetDir, false);
+		const name = cleanName(chosen.name);
+		const id = sessionIdFromFile(restoredPath);
+		const text = `Restored archived session "${name}" (${id}) to /resume (${restoredPath}).`;
+		ctx.ui.notify(`Restored "${name}" to /resume`, "info");
+		return {
+			content: [{ type: "text" as const, text }],
+			details: { restored: true, id, name, cwd: resolved.cwd, path: restoredPath },
+		};
+	}
+
+	async function openArchivePicker(ctx: ExtensionCommandContext): Promise<void> {
+		const loaded = await loadArchivedSessions();
+		if (!loaded) {
+			ctx.ui.notify("No archived sessions yet", "info");
+			return;
+		}
+		const { sessions, archiveDates } = loaded;
+		const index = readIndex();
+
+		let chosen: SessionInfo | undefined;
+		if (ctx.mode === "tui") {
+			chosen =
+				(await ctx.ui.custom<SessionInfo | null>((tui, theme, keybindings, done) => {
 					return new ArchivePicker({
 						sessions,
 						archiveDates,
@@ -528,31 +704,21 @@ export default function sessionArchive(pi: ExtensionAPI) {
 						onSelect: (session) => done(session),
 						onCancel: () => done(null),
 					});
-				}) ?? undefined;
-			} else {
-				// Non-TUI (rpc/json/print): no custom components, fall back to a flat list.
-				const options = sessions.map((s) => `${cleanName(s.name)}  ·  ${s.cwd || "?"}  ·  ${relativeTime(archiveDates.get(s.path) ?? s.modified)}`);
-				const choice = await ctx.ui.select("Resume an archived session (Enter to resume, Esc to cancel)", options);
-				if (choice === undefined) return;
-				chosen = sessions[options.indexOf(choice)];
-			}
-			if (!chosen) return;
+				})) ?? undefined;
+		} else {
+			// Non-TUI (rpc/json/print): no custom components, fall back to a flat list.
+			const options = sessions.map(
+				(s) => `${cleanName(s.name)}  ·  ${s.cwd || "?"}  ·  ${relativeTime(archiveDateOf(s, archiveDates))}`,
+			);
+			const choice = await ctx.ui.select("Resume an archived session (Enter to resume, Esc to cancel)", options);
+			if (choice === undefined) return;
+			chosen = sessions[options.indexOf(choice)];
+		}
+		if (!chosen) return;
 
-			const archivedFile = chosen.path;
-			if (!existsSync(archivedFile)) {
-				ctx.ui.notify("Archived file no longer on disk", "warning");
-				return;
-			}
-			const rel = indexKeyOf(index, archivedFile);
-			const cwd = chosen.cwd || headerCwd(archivedFile) || (rel ? index[rel]?.cwd : undefined);
-			if (!cwd) {
-				ctx.ui.notify("Session header unreadable; resume it with: pi --session <file>", "warning");
-				return;
-			}
-
-			const targetDir = join(getAgentDir(), "sessions", cwdDirName(cwd));
-			const target = join(targetDir, basename(archivedFile));
-			if (existsSync(target)) {
+		const resolved = resolveRestoreTarget(chosen, index);
+		if (!resolved.ok) {
+			if (resolved.reason === "live_exists" && resolved.target) {
 				// The session file already exists in the live tree (e.g. the session
 				// kept running after an archive attempt). Resume that copy and leave
 				// the archived one plus its index entry; the next shutdown of the
@@ -561,25 +727,148 @@ export default function sessionArchive(pi: ExtensionAPI) {
 					RESUME_LIVE_COPY,
 					CANCEL,
 				]);
-				if (action === RESUME_LIVE_COPY) await ctx.switchSession(target);
+				if (action === RESUME_LIVE_COPY) await ctx.switchSession(resolved.target);
 				return;
 			}
+			ctx.ui.notify(resolved.message, "warning");
+			return;
+		}
 
-			const action = await ctx.ui.select(`${cleanName(chosen.name)}: what now?`, [
-				RESTORE_AND_RESUME,
-				RESUME_KEEP_ARCHIVED,
-				RESTORE_ONLY,
-				CANCEL,
-			]);
-			if (action === undefined || action === CANCEL) return;
+		const action = await ctx.ui.select(`${cleanName(chosen.name)}: what now?`, [
+			RESTORE_AND_RESUME,
+			RESUME_KEEP_ARCHIVED,
+			RESTORE_ONLY,
+			CANCEL,
+		]);
+		if (action === undefined || action === CANCEL) return;
 
-			restoreArchived(archivedFile, targetDir, action === RESUME_KEEP_ARCHIVED);
-			if (action === RESTORE_ONLY) {
-				ctx.ui.notify("Restored to /resume", "info");
+		restoreArchived(resolved.archivedFile, resolved.targetDir, action === RESUME_KEEP_ARCHIVED);
+		if (action === RESTORE_ONLY) {
+			ctx.ui.notify("Restored to /resume", "info");
+			return;
+		}
+		if (action === RESUME_KEEP_ARCHIVED) ctx.ui.notify("Resuming; back to the archive when it closes", "info");
+		await ctx.switchSession(resolved.target);
+	}
+
+	pi.registerTool({
+		name: "archive_session",
+		label: "Archive session",
+		description:
+			"Archive the current session when the user says the work on it is done (\"we're done\", \"archive this session\"). Tags it [ARCHIVE] and moves it out of /resume once the session closes. Takes no arguments.",
+		parameters: Type.Object({}),
+		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+			return { content: [{ type: "text", text: archive(ctx) }], details: {} };
+		},
+	});
+
+	pi.registerTool({
+		name: "unarchive_session",
+		label: "Unarchive session",
+		description:
+			"Unarchive the current session immediately (removes the [ARCHIVE] tag and keeps it in /resume on close) when called without arguments, or restore a previously archived session back to /resume by session ID, ID prefix, file path, or name.",
+		parameters: Type.Object({
+			session: Type.Optional(
+				Type.String({
+					description:
+						"Optional session ID, ID prefix, archived file path, or name to restore from the archive. Omit to unarchive the current session.",
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (!params.session) {
+				const result = unarchiveCurrent(ctx);
+				return { content: [{ type: "text", text: result.message }], details: { scope: "current", ...result } };
+			}
+			return unarchiveByQuery(params.session, ctx);
+		},
+	});
+
+	pi.registerTool({
+		name: "list_archived_sessions",
+		label: "List archived sessions",
+		description:
+			"List archived sessions stored out of /resume (newest first), with optional scope and text filtering. Use to find a session ID before calling unarchive_session.",
+		parameters: Type.Object({
+			scope: Type.Optional(
+				Type.Unsafe<Scope>({
+					type: "string",
+					enum: ["all", "current"],
+					description: 'Filter by directory: "all" (default) lists archives across all projects, "current" restricts to the current working directory.',
+				}),
+			),
+			query: Type.Optional(
+				Type.String({
+					description: "Optional case-insensitive filter matched against session name, first message, or session ID.",
+				}),
+			),
+			limit: Type.Optional(
+				Type.Number({
+					description: `Maximum sessions to return (default ${DEFAULT_LIST_LIMIT}, max ${MAX_LIST_LIMIT}).`,
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const loaded = await loadArchivedSessions();
+			if (!loaded) {
+				return { content: [{ type: "text", text: "No archived sessions found." }], details: { total: 0, shown: 0, sessions: [] } };
+			}
+			const scope: Scope = params.scope === "current" ? "current" : "all";
+			const limit = clampLimit(params.limit);
+			const matched = filterArchivedSessions(loaded.sessions, loaded.archiveDates, {
+				scope,
+				currentCwd: ctx.cwd,
+				query: params.query,
+				sortMode: "date",
+			});
+			if (matched.length === 0) {
+				return {
+					content: [{ type: "text", text: "No archived sessions match." }],
+					details: { total: 0, shown: 0, sessions: [] },
+				};
+			}
+			const slice = matched.slice(0, limit);
+			const header =
+				matched.length > slice.length
+					? `Showing ${slice.length} of ${matched.length} archived sessions:`
+					: `${slice.length} archived session${slice.length === 1 ? "" : "s"}:`;
+			const text = `${header}\n${slice.map((s) => formatArchivedLine(s, loaded.archiveDates)).join("\n")}`;
+			const sessions = slice.map((s) => ({
+				id: sessionIdFromFile(s.path),
+				name: cleanName(s.name),
+				cwd: s.cwd || "",
+				archivedAt: archiveDateOf(s, loaded.archiveDates).toISOString(),
+				path: s.path,
+			}));
+			return {
+				content: [{ type: "text", text }],
+				details: { total: matched.length, shown: slice.length, sessions },
+			};
+		},
+	});
+
+	pi.registerCommand("archive", {
+		description: "Archive the current session (tag + move out of /resume on close)",
+		handler: async (_args, ctx) => {
+			archive(ctx);
+		},
+	});
+
+	pi.registerCommand("unarchive", {
+		description: "Unarchive the current session, or open /archives if it is not archived",
+		handler: async (_args, ctx) => {
+			if (isCurrentArchived()) {
+				unarchiveCurrent(ctx);
 				return;
 			}
-			if (action === RESUME_KEEP_ARCHIVED) ctx.ui.notify("Resuming; back to the archive when it closes", "info");
-			await ctx.switchSession(target);
+			await openArchivePicker(ctx);
+		},
+	});
+
+	pi.registerCommand("archives", {
+		description: "Browse archived sessions; restore one, resume it, or both",
+		handler: async (_args, ctx) => {
+			await openArchivePicker(ctx);
 		},
 	});
 
@@ -589,11 +878,11 @@ export default function sessionArchive(pi: ExtensionAPI) {
 		const file = ctx.sessionManager.getSessionFile() ?? "";
 		if (file.startsWith(archiveRoot())) {
 			const name = pi.getSessionName();
-			if (name?.startsWith(ARCHIVE_TAG)) pi.setSessionName(name.slice(ARCHIVE_TAG.length));
+			if (isTagged(name)) pi.setSessionName(untagged(name));
 			archiveOnShutdown = false;
 			return;
 		}
-		archiveOnShutdown = Boolean(pi.getSessionName()?.startsWith(ARCHIVE_TAG));
+		archiveOnShutdown = isTagged(pi.getSessionName());
 	});
 
 	pi.on("session_shutdown", (event, ctx) => {
@@ -621,7 +910,7 @@ export default function sessionArchive(pi: ExtensionAPI) {
 		const rel = join(cwdDirName(cwd), basename(file));
 		const index = readIndex();
 		index[rel] = {
-			name: (pi.getSessionName() ?? "").replace(ARCHIVE_TAG, "").trim() || "(unnamed)",
+			name: untagged(pi.getSessionName()) || "(unnamed)",
 			cwd,
 			archivedAt: new Date().toISOString(),
 		};

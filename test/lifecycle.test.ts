@@ -101,6 +101,11 @@ test("appendIfContinuation leaves full sessions and unrelated fragments alone", 
 
 type Handler = (event: unknown, ctx: unknown) => void;
 type Command = { handler: (args: string, ctx: unknown) => Promise<void> };
+type ToolResult = { content: { type: string; text: string }[]; details: Record<string, unknown> };
+type Tool = {
+	name: string;
+	execute: (id: string, params: Record<string, unknown>, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<ToolResult>;
+};
 
 function lastSessionName(file: string): string {
 	if (!existsSync(file)) return "";
@@ -111,26 +116,43 @@ function lastSessionName(file: string): string {
 	return names.at(-1) ?? "";
 }
 
-function loadExtension(sessionName: string | (() => string)) {
+function loadExtension(sessionName: string | undefined | (() => string | undefined), options?: { file?: string; cwd?: string }) {
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, Command>();
+	const tools = new Map<string, Tool>();
+	const notifications: string[] = [];
+	const setNameCalls: string[] = [];
+	let currentName = typeof sessionName === "function" ? undefined : sessionName;
+	const cwd = options?.cwd ?? CWD;
 	const pi = {
-		registerTool: () => {},
+		registerTool: (tool: Tool) => tools.set(tool.name, tool),
 		registerCommand: (name: string, command: Command) => commands.set(name, command),
 		on: (name: string, handler: Handler) => handlers.set(name, handler),
-		getSessionName: typeof sessionName === "string" ? () => sessionName : sessionName,
-		setSessionName: () => {},
+		getSessionName: typeof sessionName === "function" ? sessionName : () => (currentName?.trim() || undefined),
+		setSessionName: (name: string) => {
+			setNameCalls.push(name);
+			if (typeof sessionName !== "function") currentName = name;
+		},
 	};
 	sessionArchive(pi as unknown as Parameters<typeof sessionArchive>[0]);
-	const file = join(liveDir, FILE);
-	const ctx = { sessionManager: { getSessionFile: () => file, getCwd: () => CWD } };
+	const file = options?.file ?? join(liveDir, FILE);
+	const ui = { notify: (message: string) => notifications.push(message) };
+	const ctx = { cwd, ui, sessionManager: { getSessionFile: () => file, getCwd: () => cwd } };
 	const start = () => handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
 	start();
 	return {
 		file,
+		ctx,
+		notifications,
+		setNameCalls,
+		getName: () => pi.getSessionName(),
+		setName: (name: string) => {
+			if (typeof sessionName !== "function") currentName = name;
+		},
 		start,
 		shutdown: (event: Record<string, unknown>) => handlers.get("session_shutdown")?.({ type: "session_shutdown", ...event }, ctx),
 		commands,
+		tools,
 	};
 }
 
@@ -303,4 +325,229 @@ test("a live copy only offers to resume it or cancel, and Cancel moves nothing",
 	assert.deepEqual(prompts[1], ["Resume the live copy", "Cancel"]);
 	assert.deepEqual(switched, []);
 	assert.ok(existsSync(archivedFile()));
+});
+
+test("unarchive_session on the current session removes the tag and keeps it live on shutdown", async () => {
+	const { file, ctx, tools, shutdown, getName } = loadExtension("working on feature");
+	writeLines(file, [header, entry("a", null)]);
+
+	await tools.get("archive_session")!.execute("1", {}, undefined, undefined, ctx);
+	assert.equal(getName(), "[ARCHIVE] working on feature");
+
+	const res = await tools.get("unarchive_session")!.execute("2", {}, undefined, undefined, ctx);
+	assert.equal(getName(), "working on feature");
+	assert.equal(res.details.changed, true);
+
+	shutdown({ reason: "quit" });
+	assert.ok(existsSync(file));
+	assert.equal(existsSync(archivedFile()), false);
+});
+
+test("archiving and unarchiving an unnamed session clears the title cleanly and stays live", async () => {
+	const { file, ctx, tools, shutdown, getName, start } = loadExtension(undefined);
+	writeLines(file, [header, entry("a", null)]);
+
+	await tools.get("archive_session")!.execute("1", {}, undefined, undefined, ctx);
+	assert.equal(getName(), "[ARCHIVE]");
+	// Re-arming from session_start recognizes bare "[ARCHIVE]" too.
+	start();
+
+	const res = await tools.get("unarchive_session")!.execute("2", {}, undefined, undefined, ctx);
+	assert.equal(getName(), undefined);
+	assert.equal(res.details.changed, true);
+
+	shutdown({ reason: "quit" });
+	assert.ok(existsSync(file));
+});
+
+test("unarchive_session on a non-archived session is a no-op", async () => {
+	const { ctx, tools, setNameCalls } = loadExtension("active session");
+
+	const res = await tools.get("unarchive_session")!.execute("1", {}, undefined, undefined, ctx);
+	assert.equal(res.details.changed, false);
+	assert.match(res.content[0].text, /not archived/i);
+	assert.deepEqual(setNameCalls, []);
+});
+
+test("unarchive_session disarms shutdown even if the user renamed the session after archiving", async () => {
+	const { file, ctx, tools, shutdown, setName, getName } = loadExtension("initial");
+	writeLines(file, [header, entry("a", null)]);
+
+	await tools.get("archive_session")!.execute("1", {}, undefined, undefined, ctx);
+	setName("renamed manually");
+
+	const res = await tools.get("unarchive_session")!.execute("2", {}, undefined, undefined, ctx);
+	assert.equal(res.details.changed, true);
+	assert.equal(getName(), "renamed manually");
+
+	shutdown({ reason: "quit" });
+	assert.ok(existsSync(file));
+});
+
+test("unarchive_session with the current session ID unarchives the current session", async () => {
+	const { file, ctx, tools, shutdown, getName } = loadExtension("[ARCHIVE] current work");
+	writeLines(file, [header, entry("a", null)]);
+
+	const res = await tools.get("unarchive_session")!.execute("1", { session: ID }, undefined, undefined, ctx);
+	assert.equal(res.details.changed, true);
+	assert.equal(getName(), "current work");
+
+	shutdown({ reason: "quit" });
+	assert.ok(existsSync(file));
+});
+
+function seedNamedArchive(options: { id: string; cwd: string; name: string; archivedAt: string; message?: string }): string {
+	const filename = `2026-10-01T10-00-00-000Z_${options.id}.jsonl`;
+	const dir = join(agentDir, "sessions-archive", cwdDirName(options.cwd));
+	const file = join(dir, filename);
+	const hdr = JSON.stringify({ type: "session", version: 3, id: options.id, timestamp: "2026-10-01T10:00:00.000Z", cwd: options.cwd });
+	const msg = JSON.stringify({
+		type: "message",
+		id: "a",
+		parentId: null,
+		timestamp: "2026-10-01T10:00:01.000Z",
+		message: { role: "user", content: [{ type: "text", text: options.message ?? "hello" }], timestamp: 1 },
+	});
+	writeLines(file, [
+		hdr,
+		msg,
+		JSON.stringify({ type: "session_info", id: "n", parentId: "a", timestamp: "t", name: `[ARCHIVE] ${options.name}` }),
+	]);
+	const existing = existsSync(indexFile()) ? JSON.parse(readFileSync(indexFile(), "utf8")) : {};
+	existing[join(cwdDirName(options.cwd), filename)] = { name: options.name, cwd: options.cwd, archivedAt: options.archivedAt };
+	writeFileSync(indexFile(), JSON.stringify(existing));
+	return file;
+}
+
+for (const [label, queryOf] of [
+	["full ID", () => ID],
+	["ID prefix", () => ID.slice(0, 8)],
+	["file path", () => archivedFile()],
+	["name substring", () => "done"],
+] as const) {
+	test(`unarchive_session restores a stored archive by ${label}`, async () => {
+		seedArchive();
+		const { ctx, tools } = loadExtension("other session", {
+			file: join(liveDir, `2026-10-02T10-00-00-000Z_${OTHER_ID}.jsonl`),
+		});
+		const restored = join(liveDir, FILE);
+
+		const res = await tools.get("unarchive_session")!.execute("1", { session: queryOf() }, undefined, undefined, ctx);
+		assert.equal(res.details.restored, true);
+		assert.equal(res.details.path, restored);
+		assert.ok(existsSync(restored));
+		assert.equal(existsSync(archivedFile()), false);
+		assert.equal(lastSessionName(restored), "done");
+		assert.ok(existsSync(join(liveDir, FILE.replace(".jsonl", ""), "run-0", "session.jsonl")));
+		assert.deepEqual(JSON.parse(readFileSync(indexFile(), "utf8")), {});
+	});
+}
+
+test("unarchive_session refuses ambiguous queries without moving anything", async () => {
+	const first = seedNamedArchive({ id: ID, cwd: CWD, name: "SER-100 login fix", archivedAt: "2026-10-01T10:00:00.000Z" });
+	const second = seedNamedArchive({ id: OTHER_ID, cwd: CWD, name: "SER-101 login refactor", archivedAt: "2026-10-02T10:00:00.000Z" });
+	const { ctx, tools } = loadExtension("active", {
+		file: join(liveDir, "2026-10-03T10-00-00-000Z_01a0cccc-0000-7000-8000-000000000003.jsonl"),
+	});
+
+	const res = await tools.get("unarchive_session")!.execute("1", { session: "login" }, undefined, undefined, ctx);
+	assert.equal(res.details.restored, false);
+	assert.equal(res.details.reason, "ambiguous");
+	assert.match(res.content[0].text, new RegExp(ID));
+	assert.match(res.content[0].text, new RegExp(OTHER_ID));
+	assert.ok(existsSync(first));
+	assert.ok(existsSync(second));
+});
+
+test("unarchive_session reports ambiguity when a prefix matches both the current archived session and a stored archive", async () => {
+	const archived = seedNamedArchive({ id: OTHER_ID, cwd: CWD, name: "older", archivedAt: "2026-10-02T10:00:00.000Z" });
+	const { ctx, tools, getName } = loadExtension("[ARCHIVE] current");
+
+	const res = await tools.get("unarchive_session")!.execute("1", { session: "01a0" }, undefined, undefined, ctx);
+	assert.equal(res.details.restored, false);
+	assert.equal(res.details.reason, "ambiguous");
+	assert.equal(getName(), "[ARCHIVE] current");
+	assert.ok(existsSync(archived));
+});
+
+test("unarchive_session refuses to overwrite an existing live copy", async () => {
+	seedArchive();
+	writeLines(join(liveDir, FILE), [header, entry("a", null)]);
+	const { ctx, tools } = loadExtension("other", {
+		file: join(liveDir, `2026-10-02T10-00-00-000Z_${OTHER_ID}.jsonl`),
+	});
+
+	const res = await tools.get("unarchive_session")!.execute("1", { session: ID }, undefined, undefined, ctx);
+	assert.equal(res.details.restored, false);
+	assert.equal(res.details.reason, "live_exists");
+	assert.ok(existsSync(archivedFile()));
+});
+
+test("list_archived_sessions supports empty archives, scope, query, limit, and newest-first order", async () => {
+	const { ctx, tools } = loadExtension("active", { cwd: CWD });
+
+	const empty = await tools.get("list_archived_sessions")!.execute("1", {}, undefined, undefined, ctx);
+	assert.equal(empty.details.total, 0);
+	assert.match(empty.content[0].text, /No archived sessions/);
+
+	seedNamedArchive({ id: ID, cwd: CWD, name: "Alpha feature", archivedAt: "2026-10-01T10:00:00.000Z", message: "implement alpha" });
+	seedNamedArchive({ id: OTHER_ID, cwd: "/work/other", name: "Beta fix", archivedAt: "2026-10-05T10:00:00.000Z", message: "fix beta bug" });
+
+	const all = await tools.get("list_archived_sessions")!.execute("2", {}, undefined, undefined, ctx);
+	const allSessions = all.details.sessions as { id: string }[];
+	assert.equal(all.details.total, 2);
+	assert.deepEqual(
+		allSessions.map((s) => s.id),
+		[OTHER_ID, ID],
+	);
+
+	const scoped = await tools.get("list_archived_sessions")!.execute("3", { scope: "current" }, undefined, undefined, ctx);
+	assert.deepEqual(
+		(scoped.details.sessions as { id: string }[]).map((s) => s.id),
+		[ID],
+	);
+
+	const byQuery = await tools.get("list_archived_sessions")!.execute("4", { query: "beta bug" }, undefined, undefined, ctx);
+	assert.deepEqual(
+		(byQuery.details.sessions as { id: string }[]).map((s) => s.id),
+		[OTHER_ID],
+	);
+
+	const limited = await tools.get("list_archived_sessions")!.execute("5", { limit: 1 }, undefined, undefined, ctx);
+	assert.equal(limited.details.total, 2);
+	assert.equal(limited.details.shown, 1);
+	assert.match(limited.content[0].text, /Showing 1 of 2/);
+});
+
+test("/unarchive unarchives the current session directly when it is archived", async () => {
+	const { file, ctx, commands, shutdown, getName } = loadExtension("[ARCHIVE] premature");
+	writeLines(file, [header, entry("a", null)]);
+
+	await commands.get("unarchive")!.handler("", ctx);
+	assert.equal(getName(), "premature");
+
+	shutdown({ reason: "quit" });
+	assert.ok(existsSync(file));
+	assert.equal(existsSync(archivedFile()), false);
+});
+
+test("/unarchive opens the /archives picker when the current session is not archived", async () => {
+	seedArchive();
+	const { commands, file } = loadExtension("not archived", {
+		file: join(liveDir, `2026-10-02T10-00-00-000Z_${OTHER_ID}.jsonl`),
+	});
+	const prompts: string[][] = [];
+	const ui = {
+		notify: () => {},
+		select: async (_title: string, options: string[]) => {
+			prompts.push(options);
+			return prompts.length === 1 ? options[0] : "Restore only";
+		},
+	};
+
+	await commands.get("unarchive")!.handler("", { mode: "rpc", cwd: CWD, ui, switchSession: async () => {} });
+	assert.equal(prompts.length, 2);
+	assert.ok(existsSync(join(liveDir, FILE)));
+	assert.equal(lastSessionName(join(liveDir, FILE)), "done");
+	assert.notEqual(file, join(liveDir, FILE));
 });

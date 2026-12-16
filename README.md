@@ -1,6 +1,6 @@
 # @clementprevot/pi-session-archive
 
-A [Pi](https://pi.dev) extension that archives finished sessions out of the `/resume` list without deleting them. Ask the agent to archive when you wrap up, run `/archive` yourself, and browse the archive with `/archives` to restore and resume anything later.
+A [Pi](https://pi.dev) extension that archives finished sessions out of the `/resume` list without deleting them. Ask the agent to archive or unarchive a session, run `/archive` or `/unarchive` yourself, and browse the archive with `/archives` to restore and resume anything later.
 
 ## Install
 
@@ -16,6 +16,12 @@ Archiving is deliberately two-phase, so nothing is pulled from under the live se
 
 1. On archive (agent tool, `/archive`, or the picker), the session is only renamed with an `[ARCHIVE]` tag. It still runs normally.
 2. When the session closes (`session_shutdown`), the file physically moves out of pi's sessions tree into `~/.pi/agent/sessions-archive/`, in a per-cwd subdirectory. Its companions move with it: the `<session>/` directory (subagent runs, forks), the `subagent-artifacts` runs whose meta names it as parent, and its agent-browser screenshots. An `index.json` there records the original name, cwd, and archive date. A `/reload` is not a close: the session keeps running on the same file, so nothing moves. Neither is a move to another directory (such as `session_move` from pi-session-relocate): the session goes on in a new file with the same id, and it is archived from there when it closes.
+
+Unarchiving works both before and after the session closes:
+
+- `/unarchive` strips the `[ARCHIVE]` tag from the current session and cancels the pending move on close. When the current session is not archived, `/unarchive` opens the `/archives` picker instead.
+- `unarchive_session` lets the agent do the same thing. Without arguments, it unarchives the current session. With a `session` argument (ID, ID prefix, file path, or name), it moves that archived session and its companions back to `/resume`. It refuses ambiguous matches and existing live copies.
+- `list_archived_sessions` lists archived sessions newest first. Filter by `scope` (`all` or `current`), `query`, or `limit` to find a session ID before restoring it.
 
 `/archives` opens a scrollable picker over that tree: type to filter on name or first message, tab toggles scope (current directory vs all, like `/resume`), ctrl+s toggles sort (archive date vs name). Selecting an entry asks what to do before anything moves:
 
